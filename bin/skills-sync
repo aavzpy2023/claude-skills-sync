@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Clone, link and update the Claude skills that live one per repository.
+#
+# The skills directory holds symlinks into the repositories, so a skill is updated by pulling its repo and
+# nothing has to be copied. Each repo stays independent: a skill is pushed on its own, and this script only
+# knows where to find it.
+#
+#   skills-sync setup             make the bare `skills-sync` command work from any folder, and start your manifest
+#   skills-sync status            what is installed, its version, and whether it is behind its remote
+#   skills-sync install [--adopt] clone what is missing and link it into the skills directory
+#   skills-sync update            fast-forward this tool, your manifest and every managed repository
+#
+# Your manifest is ~/.config/skills-sync/skills.tsv. It is yours, not part of this repository: keep it in a
+# repository of your own to share it between machines.
+#
+# --adopt replaces a real directory in the skills directory with a symlink, after moving the directory into
+# <skills dir>/.adopted-<timestamp>/. Nothing is ever deleted.
+set -euo pipefail
+
+SKILLS_DIR="${SKILLS_DIR:-$HOME/.claude/skills}"
+REPOS_DIR="${REPOS_DIR:-$HOME/.local/share/skills-sync/repos}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+# Resolved first: run through the link in BIN_DIR, the repository would be looked up beside the link.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+MANIFEST="${MANIFEST:-${XDG_CONFIG_HOME:-$HOME/.config}/skills-sync/skills.tsv}"
+
+die() { printf 'skills-sync: %s\n' "$1" >&2; exit 1; }
+# Git Bash's `ln -s` copies by default, so the skills would look installed and never update again.
+case "$(uname -s)" in
+	MINGW*|MSYS*|CYGWIN*) die 'native Windows is not supported yet; run this inside WSL, with Claude Code in WSL too' ;;
+esac
+
+# Reads the manifest into the parallel arrays NAMES, URLS, DIRS, SUBS.
+read_manifest() {
+	[[ -f $MANIFEST ]] || die "no manifest at $MANIFEST; create it with: skills-sync setup"
+	NAMES=(); URLS=(); DIRS=(); SUBS=()
+	while IFS=$'\t' read -r name url dir sub || [[ -n ${name:-} ]]; do
+		[[ -z ${name// } || ${name:0:1} == "#" ]] && continue
+		NAMES+=("$name"); URLS+=("$url"); DIRS+=("$dir"); SUBS+=("$sub")
+	done < "$MANIFEST"
+	(( ${#NAMES[@]} )) || die "no skills listed in $MANIFEST; add one row per skill"
+}
+
+plugin_version() {
+	local repo="$1" f="$1/.claude-plugin/plugin.json"
+	[[ -f $f ]] || { printf -- '-'; return; }
+	python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","-"))' "$f" 2>/dev/null || printf -- '-'
+}
+
+# Prints "<behind>/<ahead><dirty>" for a repository, or a reason it cannot be compared.
+git_state() {
+	local repo="$1"
+	git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { printf 'not a repo'; return; }
+	local dirty=""
+	[[ -n $(git -C "$repo" status --porcelain) ]] && dirty=" dirty"
+	if ! git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+		printf 'no upstream%s' "$dirty"; return
+	fi
+	local counts behind ahead
+	counts=$(git -C "$repo" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null) || { printf 'unfetched%s' "$dirty"; return; }
+	ahead=${counts%%$'\t'*}; behind=${counts##*$'\t'}
+	if [[ $behind == 0 && $ahead == 0 ]]; then printf 'up to date%s' "$dirty"
+	else printf '%s behind, %s ahead%s' "$behind" "$ahead" "$dirty"; fi
+}
+
+on_path() {
+	local found; found=$(command -v skills-sync) || return 1
+	[[ $(readlink -f "$found") == "$SELF" ]]
+}
+
+path_hint() {
+	on_path || printf '\nTo run skills-sync from any folder: %q setup\n' "$SELF"
+}
+
+cmd_setup() {
+	local link="$BIN_DIR/skills-sync" rc
+	[[ -e $link && ! -L $link ]] && die "$link exists and is not a link; move it aside first"
+	mkdir -p "$BIN_DIR"
+	ln -sfn "$SELF" "$link"
+	printf 'linked %s -> %s\n' "$link" "$SELF"
+	if [[ ! -e $MANIFEST ]]; then
+		mkdir -p "$(dirname "$MANIFEST")"
+		cp "$SELF_DIR/skills.example.tsv" "$MANIFEST"
+		printf 'created %s: add your skills there\n' "$MANIFEST"
+	fi
+	if on_path; then
+		printf 'Ready: skills-sync works from any folder.\n'
+		return
+	fi
+	if [[ :$PATH: == *":$BIN_DIR:"* ]]; then
+		die "another skills-sync comes first on the PATH: $(command -v skills-sync)"
+	fi
+	case "${SHELL:-}" in
+		*/zsh)  rc='~/.zshrc' ;;
+		*/bash) rc='~/.bashrc' ;;
+		*)      rc='~/.profile' ;;
+	esac
+	printf '\n%s is not on your PATH. Run this once, then open a new terminal:\n\n' "$BIN_DIR"
+	printf "  echo 'export PATH=\"%s:\$PATH\"' >> %s\n" "$BIN_DIR" "$rc"
+}
+
+cmd_status() {
+	read_manifest
+	local fetch=1
+	[[ ${1:-} == --no-fetch ]] && fetch=0
+	printf '%-20s %-9s %-26s %s\n' SKILL VERSION LINK STATE
+	local i
+	for i in "${!NAMES[@]}"; do
+		local name="${NAMES[$i]}" repo="$REPOS_DIR/${DIRS[$i]}" link="$SKILLS_DIR/${NAMES[$i]}" linkstate state
+		if [[ ! -d $repo ]]; then
+			# A missing repo says nothing about the skills directory, which may still hold a stale link
+			# or a real copy. Reporting only "repo not cloned" hid copies that then blocked install.
+			if [[ -L $link ]]; then
+				printf '%-20s %-9s %-26s %s\n' "$name" - 'link, repo not cloned' 'run: skills-sync install'
+			elif [[ -d $link ]]; then
+				printf '%-20s %-9s %-26s %s\n' "$name" - 'copy, repo not cloned' 'run: skills-sync install --adopt'
+			else
+				printf '%-20s %-9s %-26s %s\n' "$name" - 'repo not cloned' 'run: skills-sync install'
+			fi
+			continue
+		fi
+		(( fetch )) && git -C "$repo" fetch --quiet 2>/dev/null || true
+		if [[ -L $link ]]; then
+			[[ $(readlink -f "$link") == $(readlink -f "$repo/${SUBS[$i]}") ]] && linkstate='symlink -> repo' || linkstate='symlink elsewhere'
+		elif [[ -d $link ]]; then
+			if diff -rq --exclude=__pycache__ --exclude=.pytest_cache --exclude='LICENSE*' "$link" "$repo/${SUBS[$i]}" >/dev/null 2>&1; then
+				linkstate='copy, in sync'
+			else
+				linkstate='copy, DRIFTED'
+			fi
+		else
+			linkstate='not installed'
+		fi
+		local hint=""
+		[[ $linkstate == copy,* ]] && hint=' | run: skills-sync install --adopt'
+		printf '%-20s %-9s %-26s %s%s\n' "$name" "$(plugin_version "$repo")" "$linkstate" "$(git_state "$repo")" "$hint"
+	done
+	# Anything in the skills directory the manifest does not cover: it will not be updated by this script.
+	local extra entry base
+	for entry in "$SKILLS_DIR"/*; do
+		[[ -e $entry ]] || continue
+		base=$(basename "$entry")
+		extra=1
+		for name in "${NAMES[@]}"; do [[ $base == "$name" ]] && extra=0 && break; done
+		(( extra )) && printf '%-20s %-9s %-26s %s\n' "$base" - 'not in manifest' 'not managed here'
+	done
+	printf '\n'
+	# A stale manifest hides a skill that was added on another machine.
+	local label where
+	for label in 'skills-sync itself' 'manifest'; do
+		[[ $label == manifest ]] && where=$(manifest_dir) || where=$SELF_DIR
+		if git -C "$where" rev-parse --git-dir >/dev/null 2>&1; then
+			(( fetch )) && git -C "$where" fetch --quiet 2>/dev/null || true
+			printf '%s: %s (%s)\n' "$label" "$(git_state "$where")" "$where"
+		else
+			printf '%s: not in a git repository (%s)\n' "$label" "$where"
+		fi
+	done
+}
+
+cmd_install() {
+	read_manifest
+	local adopt=0
+	[[ ${1:-} == --adopt ]] && adopt=1
+	local stamp; stamp=$(date +%Y%m%d%H%M%S)
+	mkdir -p "$SKILLS_DIR" "$REPOS_DIR"
+	local i
+	for i in "${!NAMES[@]}"; do
+		local name="${NAMES[$i]}" repo="$REPOS_DIR/${DIRS[$i]}" link="$SKILLS_DIR/${NAMES[$i]}" target
+		if [[ ! -d $repo ]]; then
+			printf 'cloning %s\n' "${URLS[$i]}"
+			if ! git clone --quiet "${URLS[$i]}" "$repo"; then
+				printf 'skills-sync: could not clone %s - check the URL and your access to it\n' "${URLS[$i]}" >&2
+				continue
+			fi
+		fi
+		target="$repo/${SUBS[$i]}"
+		[[ -d $target ]] || { printf 'skills-sync: %s has no %s\n' "$repo" "${SUBS[$i]}" >&2; continue; }
+		if [[ -L $link ]]; then
+			ln -sfn "$target" "$link"; printf '%s: link refreshed\n' "$name"
+		elif [[ -d $link ]]; then
+			if (( adopt )); then
+				mkdir -p "$SKILLS_DIR/.adopted-$stamp"
+				mv "$link" "$SKILLS_DIR/.adopted-$stamp/$name"
+				ln -s "$target" "$link"
+				printf '%s: adopted, old copy in %s\n' "$name" "$SKILLS_DIR/.adopted-$stamp/$name"
+			else
+				printf '%s: a real directory is in the way; rerun with --adopt to replace it with a link\n' "$name"
+			fi
+		else
+			ln -s "$target" "$link"; printf '%s: linked\n' "$name"
+		fi
+	done
+}
+
+# The manifest may be a link into the repository that holds it.
+manifest_dir() { dirname "$(readlink -f "$MANIFEST")"; }
+
+# Prints why <dir> was not pulled, or the commit it moved to. Says nothing when it is current or not a repository.
+pull_support() {
+	local label="$1" dir="$2" before err
+	git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 0
+	if [[ -n $(git -C "$dir" status --porcelain) ]]; then
+		printf '%s: uncommitted changes, not pulled\n' "$label"; return 0
+	fi
+	git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1 || return 0
+	before=$(git -C "$dir" rev-parse HEAD)
+	if ! err=$(git -C "$dir" pull --ff-only --quiet 2>&1); then
+		printf '%s: pull failed, it may be stale: %s\n' "$label" "$(head -n1 <<<"$err")"; return 0
+	fi
+	[[ $(git -C "$dir" rev-parse HEAD) == "$before" ]] || printf '%s: %s\n' "$label" "$(git -C "$dir" log -1 --format='%h %s')"
+}
+
+# The pull can rewrite this very script, which bash may still be reading, so a change re-executes it.
+self_update() {
+	[[ -n ${SKILLS_SYNC_SELF_UPDATED:-} ]] && return
+	local before; before=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null) || return 0
+	pull_support 'skills-sync itself' "$SELF_DIR"
+	[[ $(git -C "$SELF_DIR" rev-parse HEAD) == "$before" ]] && return
+	SKILLS_SYNC_SELF_UPDATED=1 exec "$SELF" update "$@"
+}
+
+cmd_update() {
+	self_update "$@"
+	[[ -f $MANIFEST ]] && pull_support manifest "$(manifest_dir)"
+	read_manifest
+	local i missing=()
+	for i in "${!NAMES[@]}"; do
+		local name="${NAMES[$i]}" repo="$REPOS_DIR/${DIRS[$i]}"
+		[[ -e $SKILLS_DIR/$name ]] || missing+=("$name")
+		[[ -d $repo ]] || { printf '%s: not cloned\n' "$name"; continue; }
+		if [[ -n $(git -C "$repo" status --porcelain) ]]; then
+			printf '%s: uncommitted changes, not pulled\n' "$name"; continue
+		fi
+		local err
+		if err=$(git -C "$repo" pull --ff-only --quiet 2>&1); then
+			printf '%s: %s\n' "$name" "$(git -C "$repo" log -1 --format='%h %s')"
+		else
+			# Not always a diverged branch: a lock held by an editor's auto-fetch, or no network, fail here too.
+			printf '%s: pull failed, pull it by hand: %s\n' "$name" "$(head -n1 <<<"$err")"
+		fi
+	done
+	if (( ${#missing[@]} )); then
+		printf '\nIn the manifest but not installed here: %s\nRun: skills-sync install\n' "${missing[*]}"
+	fi
+}
+
+case "${1:-status}" in
+	setup)   cmd_setup ;;
+	status)  shift || true; cmd_status "$@"; path_hint ;;
+	install) shift || true; cmd_install "$@"; path_hint ;;
+	update)  shift || true; cmd_update "$@" ;;
+	-h|--help|help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+	*) die "unknown command: $1" ;;
+esac
