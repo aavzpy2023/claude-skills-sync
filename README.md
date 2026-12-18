@@ -32,8 +32,9 @@ one. Here the repository is the only copy, so there is nothing to drift.
 | Set up a new computer | `skills-sync install` |
 | Know whether you are running the latest version | `skills-sync status` |
 | Bring every skill up to date | `skills-sync update` |
+| Review and apply a change in somebody else's skill | `skills-sync accept <skill>` |
 
-It never deletes anything, and it never runs a skill.
+It never deletes a skill's files, and it never runs a skill.
 
 ## Quick start
 
@@ -55,7 +56,7 @@ New skills show up in the next Claude Code session.
 
 ## Your list of skills
 
-One row per skill, four columns **separated by tabs**:
+One row per skill, its columns **separated by tabs**:
 
 ```tsv
 handoff	https://github.com/aavzpy2023/handoff.git	handoff	skills/handoff
@@ -66,7 +67,8 @@ handoff	https://github.com/aavzpy2023/handoff.git	handoff	skills/handoff
 | name | the skill's name, and its folder in `~/.claude/skills` |
 | clone URL | https, or SSH for a private repository your key can read |
 | local directory | the folder the repository is cloned into, under `$REPOS_DIR` |
-| path | where the skill is inside the repository: the folder that holds `SKILL.md` |
+| path | where the skill is inside the repository: the folder that holds `SKILL.md`, or `.` if it is at the root |
+| `external` | optional: marks a skill that is not yours, so its changes wait for your approval |
 
 Two skills can live in the same repository: give both rows the same URL and local directory.
 
@@ -78,6 +80,34 @@ ln -sfn ~/my-skills/skills.tsv ~/.config/skills-sync/skills.tsv
 ```
 
 `update` pulls that repository too, so a skill you add on one computer is announced on the others.
+
+### Skills written by others
+
+A skill is instructions and scripts that Claude Code follows with your permissions. Mark the ones you did not write
+with `external` in the fifth column:
+
+```tsv
+some-skill	https://github.com/author/repo.git	external/repo	skills/some-skill	external
+```
+
+`update` then says what is new in them without applying it. `skills-sync accept some-skill` shows the commits and the
+full diff, asks, and applies exactly what it showed. The first `install` has no earlier version to compare with, so
+read the skill then.
+
+Only the skill's folder is linked. If the repository is a plugin with hooks, commands or MCP servers, those parts are
+not installed: use `/plugin` in Claude Code for it.
+
+### Removing a skill
+
+```bash
+skills-sync remove some-skill
+```
+
+It takes away the link and the row in your list, and leaves the repository where it is: it may hold work of yours.
+Commit and push the list if you share it. On your other computers `update` then names the link that stayed behind, and
+the same command takes it away there.
+
+Deleting only the row is not enough: the link stays, and Claude Code goes on using the skill.
 
 ## How it works
 
@@ -114,10 +144,12 @@ flowchart LR
 | `skills-sync install` | clone what is missing and link it. Never replaces a real directory |
 | `skills-sync install --adopt` | the same, but moves a real directory to `~/.claude/skills/.adopted-<timestamp>/` and links in its place |
 | `skills-sync update` | fast-forward this tool, your list and every repository in it. One with uncommitted work is reported, not pulled |
+| `skills-sync accept <skill>` | show what changed in an `external` skill, ask, and apply it. Skills in the same repository move together |
+| `skills-sync remove <skill>` | take away its link and its row in your list. The repository stays |
 | `skills-sync help` | the above, from the script |
 
-Nothing is ever deleted, and no skill runs during any of this. A skill is instructions and scripts that Claude Code
-will follow, so list only repositories you trust: `update` brings whatever they publish next.
+No file of a skill is ever deleted, and no skill runs during any of this. For a skill that is not marked `external`, `update`
+brings whatever its repository publishes next, so leave the mark out only where you trust that.
 
 ## Configuration
 
@@ -142,8 +174,12 @@ an older bash: install a current one with `brew install bash`.
 | `copy, DRIFTED` | the entry is a real directory that differs from the repository. Compare them before `--adopt`: the difference may be work that was never pushed |
 | `a real directory is in the way` | `install` without `--adopt`, by design |
 | `uncommitted changes, not pulled` | commit or stash in that repository, then `update` again |
+| `external, not applied` | a skill marked `external` has new commits: `skills-sync accept <skill>` shows them |
+| `its history was rewritten or diverged` | the author replaced commits you already had, or you have commits of your own. Look at the repository before going on |
+| `two rows are named ...` | a name can be used once: the second row would take over the link of the first |
 | `pull failed, ...` | the branch diverged, or the network failed. The message shows git's own error |
 | `not in manifest` | a skill that your list does not name, so `update` does not touch it |
+| `linked here but not in the manifest` | its row is gone, maybe removed on another computer: `skills-sync remove <skill>` takes the link away |
 
 </details>
 

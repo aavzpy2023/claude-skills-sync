@@ -9,12 +9,16 @@
 #   skills-sync status            what is installed, its version, and whether it is behind its remote
 #   skills-sync install [--adopt] clone what is missing and link it into the skills directory
 #   skills-sync update            fast-forward this tool, your manifest and every managed repository
+#   skills-sync accept <skill>    show what an external skill would change, and apply it if you say yes
+#   skills-sync remove <skill>    take away the link and the row of a skill; its repository stays where it is
+#
+# A row whose fifth column is "external" is somebody else's skill: update announces its changes, only accept applies them.
 #
 # Your manifest is ~/.config/skills-sync/skills.tsv. It is yours, not part of this repository: keep it in a
 # repository of your own to share it between machines.
 #
 # --adopt replaces a real directory in the skills directory with a symlink, after moving the directory into
-# <skills dir>/.adopted-<timestamp>/. Nothing is ever deleted.
+# <skills dir>/.adopted-<timestamp>/. No file of a skill is ever deleted.
 set -euo pipefail
 
 SKILLS_DIR="${SKILLS_DIR:-$HOME/.claude/skills}"
@@ -31,15 +35,28 @@ case "$(uname -s)" in
 	MINGW*|MSYS*|CYGWIN*) die 'native Windows is not supported yet; run this inside WSL, with Claude Code in WSL too' ;;
 esac
 
-# Reads the manifest into the parallel arrays NAMES, URLS, DIRS, SUBS.
+# Reads the manifest into the parallel arrays NAMES, URLS, DIRS, SUBS, and EXTERNAL, keyed by local directory.
+# Stops if it lists nothing, unless called with "may-be-empty".
 read_manifest() {
 	[[ -f $MANIFEST ]] || die "no manifest at $MANIFEST; create it with: skills-sync setup"
 	NAMES=(); URLS=(); DIRS=(); SUBS=()
-	while IFS=$'\t' read -r name url dir sub || [[ -n ${name:-} ]]; do
+	declare -gA EXTERNAL=()
+	local -A seen=()
+	local name url dir sub kind
+	while IFS=$'\t' read -r name url dir sub kind || [[ -n ${name:-} ]]; do
 		[[ -z ${name// } || ${name:0:1} == "#" ]] && continue
+		# The second row would silently take over the link of the first.
+		[[ -z ${seen[$name]:-} ]] || die "two rows are named $name in $MANIFEST; a skill name can be used once"
+		seen[$name]=1
+		# Strict on purpose: a misspelt "external" must not turn into a skill that updates without review.
+		# An empty path column is swallowed by read, which leaves "external" in its place.
+		[[ -z $kind && $sub == external ]] && die "$name: the path column is empty; write . if SKILL.md is at the root"
+		[[ -z $kind || $kind == external ]] || die "$name: the fifth column can only be \"external\", not \"$kind\""
+		# Skills of one repository are pulled together, so one external row makes the whole repository external.
+		[[ $kind == external ]] && EXTERNAL[$dir]=1
 		NAMES+=("$name"); URLS+=("$url"); DIRS+=("$dir"); SUBS+=("$sub")
 	done < "$MANIFEST"
-	(( ${#NAMES[@]} )) || die "no skills listed in $MANIFEST; add one row per skill"
+	(( ${#NAMES[@]} )) || [[ ${1:-} == may-be-empty ]] || die "no skills listed in $MANIFEST; add one row per skill"
 }
 
 plugin_version() {
@@ -48,12 +65,18 @@ plugin_version() {
 	python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","-"))' "$f" 2>/dev/null || printf -- '-'
 }
 
+# True when <repo> has uncommitted work. Python's caches do not count: running a skill creates them, and a
+# repository that does not ignore them would never be updated again.
+is_dirty() {
+	[[ -n $(git -C "$1" status --porcelain -- ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/.pytest_cache/**') ]]
+}
+
 # Prints "<behind>/<ahead><dirty>" for a repository, or a reason it cannot be compared.
 git_state() {
 	local repo="$1"
 	git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { printf 'not a repo'; return; }
 	local dirty=""
-	[[ -n $(git -C "$repo" status --porcelain) ]] && dirty=" dirty"
+	is_dirty "$repo" && dirty=" dirty"
 	if ! git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
 		printf 'no upstream%s' "$dirty"; return
 	fi
@@ -133,7 +156,8 @@ cmd_status() {
 			linkstate='not installed'
 		fi
 		local hint=""
-		[[ $linkstate == copy,* ]] && hint=' | run: skills-sync install --adopt'
+		[[ -n ${EXTERNAL[${DIRS[$i]}]:-} ]] && hint=' | external'
+		[[ $linkstate == copy,* ]] && hint+=' | run: skills-sync install --adopt'
 		printf '%-20s %-9s %-26s %s%s\n' "$name" "$(plugin_version "$repo")" "$linkstate" "$(git_state "$repo")" "$hint"
 	done
 	# Anything in the skills directory the manifest does not cover: it will not be updated by this script.
@@ -174,6 +198,7 @@ cmd_install() {
 				printf 'skills-sync: could not clone %s - check the URL and your access to it\n' "${URLS[$i]}" >&2
 				continue
 			fi
+			[[ -n ${EXTERNAL[${DIRS[$i]}]:-} ]] && printf '%s: external, read it before you use it: %s\n' "$name" "$repo/${SUBS[$i]}"
 		fi
 		target="$repo/${SUBS[$i]}"
 		[[ -d $target ]] || { printf 'skills-sync: %s has no %s\n' "$repo" "${SUBS[$i]}" >&2; continue; }
@@ -201,7 +226,7 @@ manifest_dir() { dirname "$(readlink -f "$MANIFEST")"; }
 pull_support() {
 	local label="$1" dir="$2" before err
 	git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 0
-	if [[ -n $(git -C "$dir" status --porcelain) ]]; then
+	if is_dirty "$dir"; then
 		printf '%s: uncommitted changes, not pulled\n' "$label"; return 0
 	fi
 	git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1 || return 0
@@ -221,17 +246,136 @@ self_update() {
 	SKILLS_SYNC_SELF_UPDATED=1 exec "$SELF" update "$@"
 }
 
+# Fetches the external repository <repo> and sets INCOMING to the commit waiting for review, empty if there is none.
+# Returns 1, after saying why, when the repository cannot move forward.
+fetch_incoming() {
+	local name="$1" repo="$2" err
+	INCOMING=""
+	if ! err=$(git -C "$repo" fetch --quiet 2>&1); then
+		printf '%s: fetch failed: %s\n' "$name" "$(head -n1 <<<"$err")"; return 1
+	fi
+	if ! INCOMING=$(git -C "$repo" rev-parse --verify --quiet '@{u}'); then
+		printf '%s: no upstream branch to compare with\n' "$name"; return 1
+	fi
+	if git -C "$repo" merge-base --is-ancestor "$INCOMING" HEAD; then
+		INCOMING=""
+	elif ! git -C "$repo" merge-base --is-ancestor HEAD "$INCOMING"; then
+		printf '%s: its history was rewritten or diverged, look at it by hand: %s\n' "$name" "$repo"; return 1
+	fi
+}
+
+announce_external() {
+	local name="$1" repo="$2"
+	fetch_incoming "$name" "$repo" || return 0
+	if [[ -z $INCOMING ]]; then
+		printf '%s: %s\n' "$name" "$(git -C "$repo" log -1 --format='%h %s')"; return
+	fi
+	printf '%s: external, not applied, new commits: %s\n' "$name" "$(git -C "$repo" rev-list --count "HEAD..$INCOMING")"
+	git -C "$repo" --no-pager diff --stat=100 --stat-count=10 HEAD "$INCOMING"
+	printf '  review and apply: skills-sync accept %s\n' "$name"
+}
+
+cmd_accept() {
+	local wanted="${1:-}" i repo="" dir="" answer=""
+	[[ -n $wanted ]] || die 'which skill? skills-sync accept <skill>'
+	read_manifest
+	for i in "${!NAMES[@]}"; do
+		[[ ${NAMES[$i]} == "$wanted" ]] && dir="${DIRS[$i]}" && repo="$REPOS_DIR/$dir"
+	done
+	[[ -n $repo ]] || die "$wanted is not in $MANIFEST"
+	[[ -n ${EXTERNAL[$dir]:-} ]] || die "$wanted is not external; skills-sync update brings it up to date"
+	[[ -d $repo ]] || die "$wanted is not cloned; run: skills-sync install"
+	is_dirty "$repo" && die "$wanted has uncommitted changes in $repo"
+	fetch_incoming "$wanted" "$repo" || exit 1
+	[[ -n $INCOMING ]] || { printf '%s: nothing new\n' "$wanted"; return; }
+	git -C "$repo" --no-pager log --format='%h %an, %ad: %s' --date=short "HEAD..$INCOMING"
+	git -C "$repo" --no-pager diff --stat=100 HEAD "$INCOMING"
+	git -C "$repo" diff HEAD "$INCOMING"
+	for i in "${!NAMES[@]}"; do
+		[[ ${DIRS[$i]} == "$dir" && ${NAMES[$i]} != "$wanted" ]] && printf 'Same repository, updated too: %s\n' "${NAMES[$i]}"
+	done
+	printf 'Apply these changes to %s? [y/N] ' "$wanted"
+	read -r answer || true
+	if [[ $answer != [yY] && $answer != [yY][eE][sS] ]]; then
+		printf '\n%s: not applied\n' "$wanted"; return
+	fi
+	# The commit that was shown, not the branch: another fetch may have moved it meanwhile.
+	git -C "$repo" merge --ff-only --quiet "$INCOMING" || die "could not update $repo"
+	printf '\n%s: %s\n' "$wanted" "$(git -C "$repo" log -1 --format='%h %s')"
+}
+
+# True when <link> is a symlink into REPOS_DIR. The raw target is tried too: a link to a deleted repository
+# cannot be resolved, and it is still ours.
+is_our_link() {
+	[[ -L $1 ]] || return 1
+	[[ $(readlink "$1") == "$REPOS_DIR"/* || $(readlink -f "$1") == "$(readlink -f "$REPOS_DIR")"/* ]]
+}
+
+# Names the links that stayed behind when a skill left the manifest, usually on another computer.
+announce_unlisted() {
+	local entry base name
+	for entry in "$SKILLS_DIR"/*; do
+		is_our_link "$entry" || continue
+		base=$(basename "$entry")
+		for name in "${NAMES[@]}"; do [[ $name == "$base" ]] && continue 2; done
+		printf '\n%s: linked here but not in the manifest. To take the link away: skills-sync remove %s\n' "$base" "$base"
+	done
+}
+
+cmd_remove() {
+	local wanted="${1:-}" i row="" link file tmp others=()
+	[[ -n $wanted ]] || die 'which skill? skills-sync remove <skill>'
+	[[ $wanted != */* ]] || die "write the name of the skill, not a path: $wanted"
+	read_manifest may-be-empty
+	link="$SKILLS_DIR/$wanted"
+	for i in "${!NAMES[@]}"; do [[ ${NAMES[$i]} == "$wanted" ]] && row=$i; done
+	if [[ -z $row ]] && ! is_our_link "$link"; then
+		die "$wanted is not in $MANIFEST, and $link is not a link made by skills-sync"
+	fi
+
+	if [[ -n $row ]]; then
+		file=$(readlink -f "$MANIFEST"); tmp=$(mktemp)
+		WANTED="$wanted" awk -F'\t' '$1 != ENVIRON["WANTED"]' "$file" > "$tmp"
+		# Written in place, not moved over it, to keep the permissions of the file.
+		cat "$tmp" > "$file"; rm "$tmp"
+		printf '%s: row removed from %s\n' "$wanted" "$file"
+	fi
+
+	if is_our_link "$link"; then
+		printf '%s: link removed, it pointed to %s\n' "$wanted" "$(readlink "$link")"
+		rm "$link"
+	elif [[ -L $link || -e $link ]]; then
+		printf '%s: %s was not made by skills-sync, left alone; Claude Code still reads it\n' "$wanted" "$link"
+	fi
+
+	[[ -n $row ]] || return 0
+	for i in "${!NAMES[@]}"; do
+		[[ ${DIRS[$i]} == "${DIRS[$row]}" && $i != "$row" ]] && others+=("${NAMES[$i]}")
+	done
+	if [[ -d $REPOS_DIR/${DIRS[$row]} ]]; then
+		printf 'Its repository was not touched: %s\n' "$REPOS_DIR/${DIRS[$row]}"
+		(( ${#others[@]} )) && printf 'Other skills use that repository: %s\n' "${others[*]}"
+	fi
+	if git -C "$(manifest_dir)" rev-parse --git-dir >/dev/null 2>&1; then
+		printf 'Commit and push the list, so that your other computers know: %s\n' "$(manifest_dir)"
+	fi
+}
+
 cmd_update() {
 	self_update "$@"
 	[[ -f $MANIFEST ]] && pull_support manifest "$(manifest_dir)"
-	read_manifest
+	read_manifest may-be-empty
+	(( ${#NAMES[@]} )) || printf 'no skills listed in %s\n' "$MANIFEST"
 	local i missing=()
 	for i in "${!NAMES[@]}"; do
 		local name="${NAMES[$i]}" repo="$REPOS_DIR/${DIRS[$i]}"
 		[[ -e $SKILLS_DIR/$name ]] || missing+=("$name")
 		[[ -d $repo ]] || { printf '%s: not cloned\n' "$name"; continue; }
-		if [[ -n $(git -C "$repo" status --porcelain) ]]; then
+		if is_dirty "$repo"; then
 			printf '%s: uncommitted changes, not pulled\n' "$name"; continue
+		fi
+		if [[ -n ${EXTERNAL[${DIRS[$i]}]:-} ]]; then
+			announce_external "$name" "$repo"; continue
 		fi
 		local err
 		if err=$(git -C "$repo" pull --ff-only --quiet 2>&1); then
@@ -244,6 +388,7 @@ cmd_update() {
 	if (( ${#missing[@]} )); then
 		printf '\nIn the manifest but not installed here: %s\nRun: skills-sync install\n' "${missing[*]}"
 	fi
+	announce_unlisted
 }
 
 case "${1:-status}" in
@@ -251,6 +396,8 @@ case "${1:-status}" in
 	status)  shift || true; cmd_status "$@"; path_hint ;;
 	install) shift || true; cmd_install "$@"; path_hint ;;
 	update)  shift || true; cmd_update "$@" ;;
-	-h|--help|help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+	accept)  shift || true; cmd_accept "$@" ;;
+	remove)  shift || true; cmd_remove "$@" ;;
+	-h|--help|help) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
 	*) die "unknown command: $1" ;;
 esac

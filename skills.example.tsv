@@ -1,4 +1,4 @@
-# One row per skill, four columns separated by tabs:
-# name	clone URL	local directory under $REPOS_DIR	path of the skill inside the repository
+# One row per skill, columns separated by tabs. The fifth is optional:
+# name	clone URL	local directory under $REPOS_DIR	path of the skill inside the repository	external, if it is somebody else's
 # Remove the "# " of the next line to try it:
 # handoff	https://github.com/aavzpy2023/handoff.git	handoff	skills/handoff
