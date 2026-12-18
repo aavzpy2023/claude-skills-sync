@@ -38,6 +38,8 @@ It never deletes a skill's files, and it never runs a skill.
 
 ## Quick start
 
+You need [Git](https://git-scm.com/downloads) installed: it is what downloads this tool and every skill in your list.
+
 ```bash
 git clone https://github.com/aavzpy2023/claude-skills-sync ~/claude-skills-sync
 ~/claude-skills-sync/bin/skills-sync setup
