@@ -91,8 +91,9 @@ some-skill	https://github.com/author/repo.git	external/repo	skills/some-skill	ex
 ```
 
 `update` then says what is new in them without applying it. `skills-sync accept some-skill` shows the commits and the
-full diff, asks, and applies exactly what it showed. The first `install` has no earlier version to compare with, so
-read the skill then.
+diff of the skill's folder, asks, and moves the repository to that exact commit. Files changed outside that folder are
+counted, not shown, with the command to see them: look at them if the skill uses anything outside its own folder. The
+first `install` has no earlier version to compare with, so read the skill then.
 
 Only the skill's folder is linked. If the repository is a plugin with hooks, commands or MCP servers, those parts are
 not installed: use `/plugin` in Claude Code for it.

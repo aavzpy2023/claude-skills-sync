@@ -105,6 +105,25 @@ out=$("$S" update 2>&1)
 has "rewritten history is reported" "history was rewritten" "$out"
 has "and the rest is still updated" "demo: " "$out"
 
+new_repo many; mkdir -p "$TMP/many/skills/one" "$TMP/many/skills/two"
+echo a1 > "$TMP/many/skills/one/SKILL.md"; echo b1 > "$TMP/many/skills/two/SKILL.md"; push many one
+one="one	$TMP/many.git	external/many	skills/one	external"
+printf '%s\n' "$one" "$ours" > "$HOME/list.tsv"; "$S" install >/dev/null 2>&1
+echo b2 > "$TMP/many/skills/two/SKILL.md"; push many "two changes"
+out=$("$S" update 2>&1)
+has "update says when the skill's folder did not change" "none changes its folder" "$out"
+yes_ "and does not list the other files" '! grep -q SKILL.md <<<"$out"'
+echo a2 > "$TMP/many/skills/one/SKILL.md"; push many "one changes"
+out=$(echo n | "$S" accept one 2>&1)
+has "accept shows the skill's folder" "+a2" "$out"
+yes_ "and not the rest of the repository" '! grep -q "+b2" <<<"$out"'
+has "but counts it" "outside the folders of your skills: 1." "$out"
+printf 'two\t%s\texternal/many\tskills/two\texternal\n' "$TMP/many.git" >> "$HOME/list.tsv"
+out=$(echo y | "$S" accept one 2>&1)
+has "accept shows every listed skill it moves" "+b2" "$out"
+yes_ "with nothing left to count" '! grep -q "Not shown" <<<"$out"'
+yes_ "and applies it" '[ "$(cat "$HOME/.claude/skills/one/SKILL.md")" = a2 ]'
+
 printf '%s\n' "$ours" "$ours" > "$HOME/list.tsv"
 has "a repeated name is refused" "two rows are named demo" "$("$S" install 2>&1)"
 printf '%s\n' "${ext}s" > "$HOME/list.tsv"

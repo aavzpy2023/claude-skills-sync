@@ -264,19 +264,29 @@ fetch_incoming() {
 	fi
 }
 
+# Counts the files that differ between HEAD and <commit>, in <paths> or in the whole repository if none is given.
+count_changed() {
+	local repo="$1" commit="$2"; shift 2
+	echo $(( $(git -C "$repo" --literal-pathspecs diff --name-only --no-renames HEAD "$commit" -- "$@" | wc -l) ))
+}
+
 announce_external() {
-	local name="$1" repo="$2"
+	local name="$1" repo="$2" path="$3" commits
 	fetch_incoming "$name" "$repo" || return 0
 	if [[ -z $INCOMING ]]; then
 		printf '%s: %s\n' "$name" "$(git -C "$repo" log -1 --format='%h %s')"; return
 	fi
-	printf '%s: external, not applied, new commits: %s\n' "$name" "$(git -C "$repo" rev-list --count "HEAD..$INCOMING")"
-	git -C "$repo" --no-pager diff --stat=100 --stat-count=10 HEAD "$INCOMING"
+	commits=$(git -C "$repo" rev-list --count "HEAD..$INCOMING")
+	if [[ $(count_changed "$repo" "$INCOMING" "$path") == 0 ]]; then
+		printf '%s: external, new commits in its repository: %s, none changes its folder\n' "$name" "$commits"; return
+	fi
+	printf '%s: external, not applied, new commits: %s\n' "$name" "$commits"
+	git -C "$repo" --no-pager --literal-pathspecs diff --stat=100 --stat-count=10 HEAD "$INCOMING" -- "$path"
 	printf '  review and apply: skills-sync accept %s\n' "$name"
 }
 
 cmd_accept() {
-	local wanted="${1:-}" i repo="" dir="" answer=""
+	local wanted="${1:-}" i repo="" dir="" answer="" paths=() outside
 	[[ -n $wanted ]] || die 'which skill? skills-sync accept <skill>'
 	read_manifest
 	for i in "${!NAMES[@]}"; do
@@ -288,13 +298,23 @@ cmd_accept() {
 	is_dirty "$repo" && die "$wanted has uncommitted changes in $repo"
 	fetch_incoming "$wanted" "$repo" || exit 1
 	[[ -n $INCOMING ]] || { printf '%s: nothing new\n' "$wanted"; return; }
-	git -C "$repo" --no-pager log --format='%h %an, %ad: %s' --date=short "HEAD..$INCOMING"
-	git -C "$repo" --no-pager diff --stat=100 HEAD "$INCOMING"
+	# Every listed skill of the repository moves with this one, so all their folders are reviewed. The rest of the
+	# repository is only counted: in a large collection it would bury the part that Claude Code reads.
+	for i in "${!NAMES[@]}"; do
+		[[ ${DIRS[$i]} == "$dir" ]] && paths+=("${SUBS[$i]:-.}")
+	done
+	git -C "$repo" --no-pager --literal-pathspecs log --format='%h %an, %ad: %s' --date=short "HEAD..$INCOMING" -- "${paths[@]}"
+	git -C "$repo" --no-pager --literal-pathspecs diff --stat=100 HEAD "$INCOMING" -- "${paths[@]}"
 	# Closing the pager before the end kills git with SIGPIPE (141): that is a reader who has seen enough, not an error.
-	git -C "$repo" diff HEAD "$INCOMING" || [[ $? == 141 ]] || die "could not show the changes of $wanted"
+	git -C "$repo" --literal-pathspecs diff HEAD "$INCOMING" -- "${paths[@]}" || [[ $? == 141 ]] || die "could not show the changes of $wanted"
 	for i in "${!NAMES[@]}"; do
 		[[ ${DIRS[$i]} == "$dir" && ${NAMES[$i]} != "$wanted" ]] && printf 'Same repository, updated too: %s\n' "${NAMES[$i]}"
 	done
+	outside=$(( $(count_changed "$repo" "$INCOMING") - $(count_changed "$repo" "$INCOMING" "${paths[@]}") ))
+	if (( outside )); then
+		printf 'Not shown, files changed outside the folders of your skills: %s. To see them:\n' "$outside"
+		printf '  git -C %q diff HEAD %s\n' "$repo" "$(git -C "$repo" rev-parse --short "$INCOMING")"
+	fi
 	printf 'Apply these changes to %s? [y/N] ' "$wanted"
 	read -r answer || true
 	if [[ $answer != [yY] && $answer != [yY][eE][sS] ]]; then
@@ -376,7 +396,7 @@ cmd_update() {
 			printf '%s: uncommitted changes, not pulled\n' "$name"; continue
 		fi
 		if [[ -n ${EXTERNAL[${DIRS[$i]}]:-} ]]; then
-			announce_external "$name" "$repo"; continue
+			announce_external "$name" "$repo" "${SUBS[$i]:-.}"; continue
 		fi
 		local err
 		if err=$(git -C "$repo" pull --ff-only --quiet 2>&1); then
