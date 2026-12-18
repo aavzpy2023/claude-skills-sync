@@ -290,7 +290,8 @@ cmd_accept() {
 	[[ -n $INCOMING ]] || { printf '%s: nothing new\n' "$wanted"; return; }
 	git -C "$repo" --no-pager log --format='%h %an, %ad: %s' --date=short "HEAD..$INCOMING"
 	git -C "$repo" --no-pager diff --stat=100 HEAD "$INCOMING"
-	git -C "$repo" diff HEAD "$INCOMING"
+	# Closing the pager before the end kills git with SIGPIPE (141): that is a reader who has seen enough, not an error.
+	git -C "$repo" diff HEAD "$INCOMING" || [[ $? == 141 ]] || die "could not show the changes of $wanted"
 	for i in "${!NAMES[@]}"; do
 		[[ ${DIRS[$i]} == "$dir" && ${NAMES[$i]} != "$wanted" ]] && printf 'Same repository, updated too: %s\n' "${NAMES[$i]}"
 	done

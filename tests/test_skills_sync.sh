@@ -86,6 +86,11 @@ yes_ "accept: no leaves it as it was" '[ "$(cat "$EXT")" = e1 ]'
 yes_ "accept: no answer leaves it as it was" '[ "$(cat "$EXT")" = e1 ]'
 echo y | "$S" accept ext >/dev/null 2>&1
 yes_ "accept: yes applies it" '[ "$(cat "$EXT")" = e2 ]'
+# Larger than a pipe buffer, so that a pager closed early kills git with SIGPIPE. `script` gives git the terminal it
+# needs to start a pager at all.
+seq 100000 > "$TMP/ext/big.txt"; push ext "ext big"
+script -qec "echo y | GIT_PAGER=true '$S' accept ext" /dev/null >/dev/null 2>&1
+yes_ "accept still asks when the pager is closed early" '[ -f "$HOME/.claude/skills/ext/big.txt" ]'
 has "accept refuses a skill that is not external" "demo is not external" "$("$S" accept demo 2>&1)"
 has "accept refuses an unknown skill" "nope is not in" "$("$S" accept nope 2>&1)"
 
