@@ -1,18 +1,39 @@
-# skills-sync
+<div align="center">
+
+# 🔗 claude-skills-sync
+
+### One list. Every skill. Every computer.
+
+Keep each Claude Code skill in its own git repository,
+and have the same ones, up to date, on every computer you use.
 
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-skills-D97757?style=flat)
 ![Bash](https://img.shields.io/badge/bash-4.4%2B-4EAA25?style=flat&logo=gnubash&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3-3776AB?style=flat&logo=python&logoColor=white)
-![Git](https://img.shields.io/badge/git-required-F05032?style=flat&logo=git&logoColor=white)
-![Dependencies](https://img.shields.io/badge/dependencies-none-success?style=flat)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey?style=flat)
 [![tests](https://github.com/aavzpy2023/claude-skills-sync/actions/workflows/tests.yml/badge.svg)](https://github.com/aavzpy2023/claude-skills-sync/actions/workflows/tests.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat)
 
-Keep your Claude Code skills in their own git repositories, and have the same ones, up to date, on every computer.
+<img src="assets/demo.gif" alt="skills-sync install clones and links three skills, status shows one of them behind, and update brings it up to date" width="820">
 
-You list your skills once. One command installs them on a new computer, another updates them all, and a third
-tells you whether what you are running is the latest version.
+<sub>Real output, with made-up skills.</sub>
+
+</div>
+
+---
+
+## Why
+
+Skills copied by hand drift: each computer ends up with its own version, and nothing tells you which one is the good
+one. Here the repository is the only copy, so there is nothing to drift.
+
+| You want to | Run |
+|---|---|
+| Set up a new computer | `skills-sync install` |
+| Know whether you are running the latest version | `skills-sync status` |
+| Bring every skill up to date | `skills-sync update` |
+
+It never deletes anything, and it never runs a skill.
 
 ## Quick start
 
@@ -58,7 +79,7 @@ ln -sfn ~/my-skills/skills.tsv ~/.config/skills-sync/skills.tsv
 
 `update` pulls that repository too, so a skill you add on one computer is announced on the others.
 
-## The model
+## How it works
 
 ```mermaid
 flowchart LR
@@ -133,6 +154,14 @@ bash tests/test_skills_sync.sh
 ```
 
 They run in a temporary HOME with throwaway repositories, without network.
+
+## Works well with
+
+| | | |
+|---|---|---|
+| 🔗 | **claude-skills-sync** | Keeps your skills installed and up to date on every computer |
+| 🤝 | [**Handoff**](https://github.com/aavzpy2023/handoff) | Carries the open work from one session to the next |
+| 🧠 | [**ClaudeBrain**](https://github.com/aavzpy2023/ClaudeBrain) | Archives every session word for word, and finds any of them later |
 
 ## License
 
